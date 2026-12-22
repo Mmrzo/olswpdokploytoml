@@ -1,0 +1,229 @@
+# =============================================================================
+#  OpenLiteSpeed + WordPress template for Dokploy (Domains-tab variant)
+#  One Compose deployment = one website.
+#
+#  Domain routing is NOT set with Traefik labels here. Attach the domain from
+#  the Dokploy UI instead:
+#    Compose service -> Domains tab -> Add Domain
+#      Host: your-domain.com   Service: litespeed   Container Port: 80
+#      HTTPS: enabled, Certificate: Let's Encrypt
+#  Dokploy injects the Traefik labels for you when it deploys.
+#
+#  Still set DOMAIN (and the other variables) in the "Environment" tab:
+#  DOMAIN is used for the WordPress URL and the OpenLiteSpeed vhost.
+#
+#  Do NOT add traefik.* labels manually to this file; the labels written by
+#  the Dokploy Domains tab would conflict with them.
+# =============================================================================
+
+services:
+  litespeed:
+    image: litespeedtech/openlitespeed:${OLS_VERSION:-1.9.6}-${PHP_VERSION:-lsphp83}
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Tehran}
+      DOMAIN: ${DOMAIN:?Set DOMAIN in Environment, e.g. example.com}
+      DB_HOST: mysql
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?Set MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER:?Set MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}
+      WP_LOCALE: ${WP_LOCALE:-fa_IR}
+      WP_TITLE: ${WP_TITLE:-سایت وردپرسی}
+      WP_ADMIN_USER: ${WP_ADMIN_USER:-admin}
+      WP_ADMIN_PASSWORD: ${WP_ADMIN_PASSWORD:-}
+      WP_ADMIN_EMAIL: ${WP_ADMIN_EMAIL:-}
+      WP_AUTO_INSTALL: ${WP_AUTO_INSTALL:-true}
+      WP_LSCACHE: ${WP_LSCACHE:-true}
+    volumes:
+      - ols_conf:/usr/local/lsws/conf
+      - ols_admin_conf:/usr/local/lsws/admin/conf
+      - ols_logs:/usr/local/lsws/logs
+      - ols_html:/var/www/vhosts/localhost/html
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks:
+      - default
+      - dokploy-network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:80/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    # The official entrypoint starts OpenLiteSpeed and then runs this command.
+    # It is idempotent: it only creates the vhost / installs WordPress once.
+    command:
+      - bash
+      - -c
+      - |
+        set -u
+
+        WP_PATH=/var/www/vhosts/localhost/html
+        LOG="[OLS-init]"
+
+        echo "$$LOG started, DOMAIN=$$DOMAIN"
+
+        # 1) Wait for MariaDB (up to ~120 seconds)
+        i=0
+        until mysql -h "$$DB_HOST" -u "$$MYSQL_USER" -p"$$MYSQL_PASSWORD" -e 'SELECT 1' >/dev/null 2>&1; do
+          i=$$((i + 1))
+          if [ "$$i" -ge 60 ]; then
+            echo "$$LOG MariaDB is not ready after 120s, skipping WordPress install"
+            break
+          fi
+          sleep 2
+        done
+
+        # 2) Create an OpenLiteSpeed vhost for DOMAIN and reuse the same docroot.
+        #    A proper vhost gives correct SERVER_NAME and per-domain access logs.
+        if [ ! -e "/var/www/vhosts/$$DOMAIN" ]; then
+          ln -s /var/www/vhosts/localhost "/var/www/vhosts/$$DOMAIN"
+        fi
+
+        if ! grep -qF "member $$DOMAIN" /usr/local/lsws/conf/httpd_config.conf; then
+          awk -v d="$$DOMAIN" '
+            $$1 == "listeners" && $$2 == "HTTP," && $$3 == "HTTPS" {
+              print
+              print "  member " d " {"
+              print "    vhDomain              " d ",www." d
+              print "  }"
+              next
+            }
+            { print }
+          ' /usr/local/lsws/conf/httpd_config.conf > /tmp/httpd_config.conf.tmp &&
+          mv /tmp/httpd_config.conf.tmp /usr/local/lsws/conf/httpd_config.conf &&
+          /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 || true
+          echo "$$LOG vhost $$DOMAIN added"
+        fi
+
+        # 3) Install WordPress once. Safe to restart the container afterwards.
+        if [ "$$WP_AUTO_INSTALL" = "true" ] && [ ! -f "$$WP_PATH/wp-config.php" ]; then
+          if [ -z "$$WP_ADMIN_PASSWORD" ] || [ -z "$$WP_ADMIN_EMAIL" ]; then
+            echo "$$LOG WP_ADMIN_PASSWORD or WP_ADMIN_EMAIL is empty, skipping WordPress install"
+          else
+            echo "$$LOG installing WordPress ($$WP_LOCALE) in $$WP_PATH"
+            rm -f "$$WP_PATH/index.html"
+            if ! wp core download --path="$$WP_PATH" --locale="$$WP_LOCALE" --force --allow-root --quiet; then
+              echo "$$LOG no full build for locale $$WP_LOCALE, falling back to en_US"
+              if ! wp core download --path="$$WP_PATH" --force --allow-root --quiet; then
+                echo "$$LOG wp core download failed, the container will keep running"
+                exit 0
+              fi
+            fi
+            wp config create --path="$$WP_PATH" --dbname="$$MYSQL_DATABASE" --dbuser="$$MYSQL_USER" --dbpass="$$MYSQL_PASSWORD" --dbhost="$$DB_HOST" --skip-check --allow-root || {
+              echo "$$LOG wp config create failed"
+              exit 0
+            }
+            wp core install --path="$$WP_PATH" --url="https://$$DOMAIN" --title="$$WP_TITLE" --admin_user="$$WP_ADMIN_USER" --admin_password="$$WP_ADMIN_PASSWORD" --admin_email="$$WP_ADMIN_EMAIL" --skip-email --allow-root || {
+              echo "$$LOG wp core install failed"
+              exit 0
+            }
+            wp config set WP_MEMORY_LIMIT 256M --path="$$WP_PATH" --allow-root || true
+            wp config set WP_MAX_MEMORY_LIMIT 512M --path="$$WP_PATH" --allow-root || true
+            wp config set DISALLOW_FILE_EDIT true --raw --path="$$WP_PATH" --allow-root || true
+            # Most locales (like fa_IR) have no full WordPress build: install
+            # the language pack on top of the en_US core download instead.
+            if [ "$$WP_LOCALE" != "en_US" ]; then
+              wp language core install "$$WP_LOCALE" --activate --path="$$WP_PATH" --allow-root || echo "$$LOG could not install language pack $$WP_LOCALE"
+            fi
+            if [ "$$WP_LSCACHE" = "true" ]; then
+              wp plugin install litespeed-cache --path="$$WP_PATH" --activate --allow-root || true
+            fi
+            wp rewrite structure '/index.php/%postname%/' --path="$$WP_PATH" --allow-root || true
+            wp rewrite flush --path="$$WP_PATH" --hard --allow-root || true
+            # Trust the HTTPS flag sent by Traefik (TLS is terminated there).
+            mkdir -p "$$WP_PATH/wp-content/mu-plugins"
+            cat > "$$WP_PATH/wp-content/mu-plugins/reverse-proxy.php" <<'PHP'
+        <?php
+        if (isset($$_SERVER['HTTP_X_FORWARDED_PROTO']) && $$_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') {
+            $$_SERVER['HTTPS'] = 'on';
+            $$_SERVER['SERVER_PORT'] = 443;
+        }
+        PHP
+            chown -R 1000:1000 "$$WP_PATH"
+            echo "$$LOG WordPress installed: https://$$DOMAIN"
+          fi
+        fi
+
+        # 4) Keep the WordPress URL in sync with DOMAIN (runs on every start,
+        #    so changing DOMAIN in the Environment tab and redeploying is safe).
+        if [ -f "$$WP_PATH/wp-config.php" ]; then
+          if wp core is-installed --path="$$WP_PATH" --allow-root >/dev/null 2>&1; then
+            CURRENT_HOME=$$(wp option get home --path="$$WP_PATH" --allow-root 2>/dev/null || true)
+            if [ -n "$$CURRENT_HOME" ] && [ "$$CURRENT_HOME" != "https://$$DOMAIN" ]; then
+              wp option update home "https://$$DOMAIN" --path="$$WP_PATH" --allow-root || true
+              wp option update siteurl "https://$$DOMAIN" --path="$$WP_PATH" --allow-root || true
+              echo "$$LOG WordPress URL updated to https://$$DOMAIN"
+            fi
+          fi
+        fi
+
+        echo "$$LOG init finished"
+
+  mysql:
+    image: mariadb:${MARIADB_VERSION:-13.0}
+    restart: unless-stopped
+    command: ["--max-allowed-packet=512M"]
+    environment:
+      TZ: ${TZ:-Asia/Tehran}
+      MARIADB_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+      MARIADB_DATABASE: ${MYSQL_DATABASE:?Set MYSQL_DATABASE}
+      MARIADB_USER: ${MYSQL_USER:?Set MYSQL_USER}
+      MARIADB_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}
+    volumes:
+      - db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - default
+
+  redis:
+    image: redis:${REDIS_VERSION:-alpine}
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - default
+
+  # No public port: add a domain to the "phpmyadmin" service in Dokploy if you
+  # want to expose it (for example db.example.com -> port 80). It is only on
+  # the internal network by default.
+  phpmyadmin:
+    image: phpmyadmin/phpmyadmin:${PHPMYADMIN_VERSION:-5.2.3}
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Tehran}
+      PMA_HOST: mysql
+      PMA_PORT: 3306
+      PMA_ARBITRARY: 0
+      UPLOAD_LIMIT: 64M
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks:
+      - default
+
+volumes:
+  ols_conf:
+  ols_admin_conf:
+  ols_logs:
+  ols_html:
+  db_data:
+  redis_data:
+
+networks:
+  default:
+    driver: bridge
+  dokploy-network:
+    external: true

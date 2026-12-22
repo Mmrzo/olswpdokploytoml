@@ -1,0 +1,15 @@
+[
+  {
+    "id": "ols-wordpress",
+    "name": "OpenLiteSpeed WordPress",
+    "version": "1.1.0",
+    "description": "OpenLiteSpeed + WordPress + MariaDB + Redis + phpMyAdmin. Assign the domain from the Dokploy Domains tab.",
+    "logo": "logo.svg",
+    "links": {
+      "github": "https://github.com/litespeedtech/ols-docker-env",
+      "website": "https://openlitespeed.org/",
+      "docs": "https://docs.dokploy.com/docs/core/docker-compose"
+    },
+    "tags": ["wordpress", "openlitespeed", "php", "cms", "litespeed"]
+  }
+]
